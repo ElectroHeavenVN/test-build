@@ -1,0 +1,179 @@
+name: Build cloudflared for ZTE ZX279128S / HV3601P router
+
+# Builds a cloudflared binary for the ZTE ZX279128S / HV3601P router:
+#   linux/arm, EABI5, STATIC (CGO_ENABLED=0), GOARM=5 (soft-float).
+#
+# Why GOARM=5: the vendor kernel is built with CONFIG_VFP=n, so any VFP
+# instruction traps -> "Illegal instruction" (exit 132).  GOARM=7 emits VFP.
+#
+# GitHub-hosted runner => no local toolchain needed.
+# Artifacts: dist/cloudflared + .tar.gz + .sha256
+
+on:
+  workflow_dispatch:
+    inputs:
+      cloudflared_version:
+        description: 'cloudflared tag, e.g. 2026.11.0 (empty/"latest" = newest)'
+        required: false
+        default: 'latest'
+      make_release:
+        description: 'Create a GitHub Release with the built files'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Resolve cloudflared version
+        id: ver
+        run: |
+          set -euo pipefail
+          want='${{ inputs.cloudflared_version }}'
+          if [ -z "$want" ] || [ "$want" = "latest" ]; then
+            want=$(git ls-remote --tags --refs https://github.com/cloudflare/cloudflared.git \
+              | awk -F/ '{print $NF}' \
+              | grep -E '^[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,2}$' \
+              | sort -V | tail -n1)
+          fi
+          [ -n "$want" ] || { echo "cannot resolve version"; exit 1; }
+          echo "version=$want" >> "$GITHUB_OUTPUT"
+          echo "building cloudflared $want"
+
+      - name: Download source tarball
+        run: |
+          set -euo pipefail
+          v='${{ steps.ver.outputs.version }}'
+          curl -sSL --retry 3 --retry-delay 5 -o /tmp/cf.tar.gz \
+            "https://github.com/cloudflare/cloudflared/archive/refs/tags/${v}.tar.gz"
+          mkdir -p src
+          tar -xzf /tmp/cf.tar.gz -C src --strip-components=1
+          head -n 3 src/go.mod
+
+      - name: Set up Go (version from cloudflared's go.mod)
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: src/go.mod
+          check-latest: true
+          cache: true
+          cache-dependency-path: src/go.sum
+
+      - name: Build static linux/arm binary
+        env:
+          GOOS: linux
+          GOARCH: arm
+          GOARM: 5
+          CGO_ENABLED: '0'
+          GOFLAGS: -mod=readonly
+        run: |
+          set -euo pipefail
+          cd src
+          go version
+          echo "target: $GOOS/$GOARCH GOARM=$GOARM CGO=$CGO_ENABLED"
+          mkdir -p ../dist
+          go build -trimpath -buildvcs=false \
+            -ldflags "-s -w -X main.Version=${{ steps.ver.outputs.version }} -X main.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -o ../dist/cloudflared ./cmd/cloudflared
+          ls -lh ../dist
+
+      - name: Verify ELF (static, ARM, soft-float build)
+        run: |
+          set -euo pipefail
+          f=dist/cloudflared
+          file "$f"
+          readelf -h "$f" | sed -n '1,20p'
+          size=$(stat -c %s "$f")
+
+          machine=$(readelf -h "$f" | awk -F: '/Machine/{gsub(/^ +/,"",$2); print $2}')
+          [ "$machine" = "ARM" ] || { echo "::error::wrong machine: $machine"; exit 1; }
+          if readelf -l "$f" | grep -q INTERP; then
+            echo "::error::binary is dynamically linked"
+            exit 1
+          fi
+
+          # Go's internal linker does NOT set EF_ARM_ABI_FLOAT_SOFT/HARD
+          # (always e_flags=0x05000002), so the authoritative check is the
+          # embedded build info.
+          info=$(go version -m "$f")
+          echo "$info" | sed -n '/^[[:space:]]*build[[:space:]]/p'
+          flat=$(printf '%s\n' "$info" | tr '\t' ' ')
+          for want in ' build GOARM=5' ' build CGO_ENABLED=0' ' build GOARCH=arm' ' build GOOS=linux'; do
+            echo "$flat" | grep -qF -- "$want" || {
+              echo "::error::missing build setting:${want} (wrong GOARM will SIGILL on CONFIG_VFP=n)"
+              exit 1
+            }
+          done
+          if readelf -h "$f" | grep -qi 'hard-float'; then
+            echo "::error::hard-float ABI flag present"
+            exit 1
+          fi
+
+          [ "$size" -lt 41943040 ] || { echo "::error::binary too big for /mnt/other (43 MB free)"; exit 1; }
+          echo "size: $size bytes"
+
+      - name: Pack with UPX
+        run: |
+          set -euo pipefail
+          curl -sSL --retry 3 -o /tmp/upx.tar.xz \
+            https://github.com/upx/upx/releases/download/v5.3.0/upx-5.3.0-amd64_linux.tar.xz
+          mkdir -p /tmp/upx
+          tar -xJf /tmp/upx.tar.xz -C /tmp/upx --strip-components=1
+          /tmp/upx/upx --version | sed -n '1p'
+          cp dist/cloudflared dist/cloudflared.upx
+          /tmp/upx/upx --best --lzma dist/cloudflared.upx
+          /tmp/upx/upx -t dist/cloudflared.upx
+          ls -l dist
+
+      - name: Package
+        id: pkg
+        run: |
+          set -euo pipefail
+          v='${{ steps.ver.outputs.version }}'
+          cd dist
+
+          tar -czf cloudflared.tar.gz cloudflared
+          sha256sum cloudflared.tar.gz | tee cloudflared.tar.gz.sha256
+
+          cp cloudflared.upx cloudflared-upx
+          tar -czf cloudflared-upx.tar.gz cloudflared-upx
+          sha256sum cloudflared-upx.tar.gz | tee cloudflared-upx.tar.gz.sha256
+
+          echo "name=cloudflared-hv3601p-${v}-goarm5" >> "$GITHUB_OUTPUT"
+          ls -lh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: |
+            dist/cloudflared
+            dist/cloudflared-upx
+            dist/cloudflared.tar.gz
+            dist/cloudflared.tar.gz.sha256
+            dist/cloudflared-upx.tar.gz
+            dist/cloudflared-upx.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: cloudflared-hv3601p
+          name: Cloudflared build for ZTE ZX279128S (HV3601P V9.2)
+          body: |
+            Static `linux/arm` cloudflared built for ZTE ZX279128S (HV3601P V9.2).
+
+            * `cloudflared.tar.gz` - binary not compressed
+            * `cloudflared-upx.tar.gz` - binary packed with UPX 5.3.0 (~6 MB, unpacks in RAM at start)
+            * GOARM=5 (soft-float — required, kernel is CONFIG_VFP=n)
+            * CGO disabled, fully static, stripped
+            * `main.Version=${{ steps.ver.outputs.version }}`
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256
+          fail_on_unmatched_files: true
