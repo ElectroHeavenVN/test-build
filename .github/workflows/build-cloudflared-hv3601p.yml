@@ -157,7 +157,7 @@ jobs:
           retention-days: 30
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: cloudflared-hv3601p
           name: Cloudflared build for ZTE ZX279128S (HV3601P V9.2)
